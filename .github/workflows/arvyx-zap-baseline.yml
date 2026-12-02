@@ -1,0 +1,32 @@
+# .github/workflows/arvyx-zap-baseline.yml
+name: Arvyx passive web scan (ZAP baseline)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 5 * * 1"      # weekly
+permissions:
+  contents: read
+jobs:
+  zap-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TARGET: ${{ vars.ARVYX_ZAP_TARGET }}   # e.g. https://staging.example.com (a domain verified in Arvyx)
+    steps:
+      - name: Confirm the target is a verified Arvyx domain
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+        run: |
+          curl -sS --fail-with-body -G https://api.arvyx.site/api/mcp/authorize \
+            --data-urlencode "target=$TARGET" -H "Authorization: Bearer $ARVYX_API_KEY"
+      - name: ZAP baseline (passive rules only, forms never submitted)
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+            -t "$TARGET" -m 1 -I -r report.html \
+            -z "-config spider.postform=false -config spider.processform=false"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-baseline-report
+          path: zap/report.html

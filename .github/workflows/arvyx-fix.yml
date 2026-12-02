@@ -1,0 +1,32 @@
+# .github/workflows/arvyx-fix.yml
+# Comment "@claude fix Arvyx issue <issue id>" on an issue or pull request.
+name: Arvyx fix with Claude
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+permissions:
+  contents: write             # push the fix branch (never merges; protect your default branch)
+  pull-requests: write
+  issues: write
+  id-token: write
+jobs:
+  fix:
+    if: contains(github.event.comment.body, '@claude')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: anthropics/claude-code-action@v1
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}   # your own Claude key; Arvyx never sees it
+          claude_args: |
+            --mcp-config '{"mcpServers":{"arvyx":{"command":"npx","args":["-y","-p","@arvyx/mcp@0.5","arvyx-mcp"],"env":{"ARVYX_API_KEY":"${ARVYX_API_KEY}"}}}}'
+            --allowedTools "mcp__arvyx__arvyx_issue,mcp__arvyx__arvyx_issues,mcp__arvyx__arvyx_fix,mcp__arvyx__arvyx_start_fix,mcp__arvyx__arvyx_mark_fix_submitted,mcp__arvyx__arvyx_code_scan,Read,Edit,Write,Glob,Grep"
+            --append-system-prompt "To fix an Arvyx issue: read it with arvyx_issue, call arvyx_start_fix, make the smallest change that fixes it, then call arvyx_mark_fix_submitted with the commit. Never print or commit secret values. Never say the issue is fixed: only the next Arvyx scan of the default branch verifies it."
