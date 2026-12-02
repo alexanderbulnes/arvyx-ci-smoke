@@ -10,7 +10,6 @@ permissions:
   contents: write             # push the fix branch (never merges; protect your default branch)
   pull-requests: write
   issues: write
-  id-token: write
 jobs:
   fix:
     if: contains(github.event.comment.body, '@claude')
@@ -26,6 +25,7 @@ jobs:
           ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}   # your own Claude key; Arvyx never sees it
+          github_token: ${{ github.token }}   # the job's own token: no GitHub App to install
           claude_args: |
             --mcp-config '{"mcpServers":{"arvyx":{"command":"npx","args":["-y","-p","@arvyx/mcp@0.5","arvyx-mcp"],"env":{"ARVYX_API_KEY":"${ARVYX_API_KEY}"}}}}'
             --allowedTools "mcp__arvyx__arvyx_issue,mcp__arvyx__arvyx_issues,mcp__arvyx__arvyx_fix,mcp__arvyx__arvyx_start_fix,mcp__arvyx__arvyx_mark_fix_submitted,mcp__arvyx__arvyx_code_scan,Read,Edit,Write,Glob,Grep"
