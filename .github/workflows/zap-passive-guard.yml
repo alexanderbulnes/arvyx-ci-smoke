@@ -1,10 +1,11 @@
-# TEMPORARY: runs the arvyx-zap-baseline.yml ZAP command on a Linux runner against a local throwaway site.
-name: zap selftest (temporary)
+# QA regression (rule 1): runs the ZAP command from arvyx-zap-baseline.yml against a throwaway site on this runner
+# and fails if ZAP sends anything but GET, or writes no report. Keep the docker line identical to the snippet.
+name: zap passive guard
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  selftest:
+  guard:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -13,7 +14,7 @@ jobs:
           docker network create zapnet
           docker run -d --name zapsite --network zapnet -v "$PWD/site:/srv:ro" python:3-alpine sh -c "cd /srv && python -m http.server 8000"
           sleep 3
-      - name: Exact command from arvyx-zap-baseline.yml (TARGET = local site)
+      - name: ZAP command from arvyx-zap-baseline.yml
         env:
           TARGET: http://zapsite:8000/
         run: |
@@ -21,6 +22,9 @@ jobs:
           docker run --rm --network zapnet -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
             -t "$TARGET" -m 1 -I -r report.html --autooff \
             -z "-config spider.postform=false -config spider.processform=false"
-      - run: |
-          ls -la zap; test -s zap/report.html && echo "REPORT OK"
-          docker logs zapsite 2>&1 | grep -oE '"(GET|POST|PUT|DELETE) [^ ]*' | sort | uniq -c
+      - name: Only GET requests, report written
+        run: |
+          test -s zap/report.html
+          docker logs zapsite 2>&1 | grep -oE '"[A-Z]+ /[^ ]*' | sort | uniq -c
+          ! docker logs zapsite 2>&1 | grep -qE '"(POST|PUT|PATCH|DELETE) '
+          docker logs zapsite 2>&1 | grep -q '"GET /a.html'
