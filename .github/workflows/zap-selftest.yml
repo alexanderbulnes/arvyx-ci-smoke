@@ -1,0 +1,26 @@
+# TEMPORARY: runs the arvyx-zap-baseline.yml ZAP command on a Linux runner against a local throwaway site.
+name: zap selftest (temporary)
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: |
+          mkdir -p site && printf '<html><body><a href="/a.html">a</a><form method="post" action="/s"><input name="q"></form></body></html>' > site/index.html && echo '<html>a</html>' > site/a.html
+          docker network create zapnet
+          docker run -d --name zapsite --network zapnet -v "$PWD/site:/srv:ro" python:3-alpine sh -c "cd /srv && python -m http.server 8000"
+          sleep 3
+      - name: Exact command from arvyx-zap-baseline.yml (TARGET = local site)
+        env:
+          TARGET: http://zapsite:8000/
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm --network zapnet -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+            -t "$TARGET" -m 1 -I -r report.html \
+            -z "-config spider.postform=false -config spider.processform=false"
+      - run: |
+          ls -la zap; test -s zap/report.html && echo "REPORT OK"
+          docker logs zapsite 2>&1 | grep -oE '"(GET|POST|PUT|DELETE) [^ ]*' | sort | uniq -c
