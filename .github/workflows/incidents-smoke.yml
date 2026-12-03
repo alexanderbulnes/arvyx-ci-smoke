@@ -1,0 +1,46 @@
+# QA only (Arvyx's own regression check): the PUBLISHED @arvyx/mcp, as a real MCP client against production,
+# answers arvyx_incidents (Sentinel SOC analyst) for the QA org: either no open incidents, or incidents with playbooks.
+name: Sentinel incidents smoke
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@arvyx/mcp version"
+        default: "0.6.0"
+permissions:
+  contents: read
+jobs:
+  incidents:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install the published MCP server and an MCP client
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/client" && cd "$RUNNER_TEMP/client"
+          npm init -y > /dev/null
+          npm install --silent "@arvyx/mcp@$VERSION" @modelcontextprotocol/sdk
+          cat > probe.mjs <<'JS'
+          import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+          import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+          const client = new Client({ name: "qa-probe", version: "1" });
+          await client.connect(new StdioClientTransport({ command: "node",
+            args: [process.env.RUNNER_TEMP + "/client/node_modules/@arvyx/mcp/index.js"], env: process.env }));
+          const tools = (await client.listTools()).tools.map((t) => t.name);
+          const r = await client.callTool({ name: "arvyx_incidents", arguments: {} });
+          const text = r.content.map((c) => c.text).join("\n");
+          console.log(text);
+          await client.close();
+          const ok = tools.includes("arvyx_incidents") && !r.isError &&
+            (text.startsWith("No open incidents") || (text.startsWith("## [") && text.includes("Playbook:")));
+          console.log(ok ? "QA OK" : "QA FAILED");
+          process.exit(ok ? 0 : 1);
+          JS
+      - name: arvyx_incidents answers against production
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+        run: node "$RUNNER_TEMP/client/probe.mjs"
