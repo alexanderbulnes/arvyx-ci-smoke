@@ -19,7 +19,7 @@ jobs:
         run: |
           mkdir -p zap && chmod 777 zap
           docker run --rm --network zapnet -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
-            -t "$TARGET" -m 1 -I -r report.html \
+            -t "$TARGET" -m 1 -I -r report.html --autooff \
             -z "-config spider.postform=false -config spider.processform=false"
       - run: |
           ls -la zap; test -s zap/report.html && echo "REPORT OK"
