@@ -83,9 +83,10 @@ jobs:
         env:
           ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
           ARVYX_DEFAULT_BRANCH: main
+          ARVYX_BRANCH: predeploy-qa   # Actions sets GITHUB_REF_NAME=main; a local agent's branch comes from git
         run: |
           git checkout -q -b predeploy-qa
           printf '%s\n' 'const { exec } = require("child_process");' \
             'module.exports = (req, res) => exec("nslookup " + req.query.name, (e, out) => res.send(out));' > lookup.js
           git add lookup.js && git -c user.name=qa -c user.email=qa@example.com commit -qm "QA: vulnerable lookup"
-          node "$RUNNER_TEMP/client/probe.mjs" "DO NOT SHIP" "lookup.js"
+          node "$RUNNER_TEMP/client/probe.mjs" "DO NOT SHIP" "lookup.js:2"
