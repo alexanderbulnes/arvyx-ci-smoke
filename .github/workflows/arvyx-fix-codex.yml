@@ -87,8 +87,10 @@ jobs:
             commit -m "Arvyx fix: $title" -m "Arvyx issue $ISSUE (prepared by Codex)"
           gh auth setup-git   # push with the job token only here, not stored in .git/config
           git push -u origin "$branch"
+          # Needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests".
           url=$(gh pr create --head "$branch" --title "Arvyx fix: $title" \
-            --body "Fixes Arvyx issue $ISSUE. Prepared by Codex; review before merging. The next Arvyx scan of the default branch verifies it.")
-          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" '{commit: $c, pr_url: $u}' |
+            --body "Fixes Arvyx issue $ISSUE. Prepared by Codex; review before merging. The next Arvyx scan of the default branch verifies it.") ||
+            { url=""; echo "::warning::Pushed $branch but GitHub did not let Actions open the pull request; open it from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/new/$branch"; }
+          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" '{commit: $c} + (if $u == "" then {} else {pr_url: $u} end)' |
             curl -sS --fail-with-body -X POST -H "Authorization: Bearer $ARVYX_API_KEY" -H "Content-Type: application/json" \
               --data @- "https://api.arvyx.site/api/mcp/issues/$ISSUE/fix-submitted"
