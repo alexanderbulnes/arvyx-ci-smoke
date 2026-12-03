@@ -1,0 +1,91 @@
+# QA only (Arvyx's own regression check): the PUBLISHED @arvyx/mcp, as a real MCP client against production,
+# answers arvyx_predeploy_check correctly. A: main as is (old issues only) -> OK TO SHIP with warnings.
+# B: a local, never-pushed branch adding a command injection -> DO NOT SHIP naming the file.
+name: Pre-deploy check smoke
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@arvyx/mcp version"
+        default: "0.5.5"
+permissions:
+  contents: read
+jobs:
+  predeploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Trivy, Gitleaks and zizmor (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          T=0.76.2 G=8.30.1
+          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v$T/trivy_${T}_Linux-64bit.tar.gz"
+          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v$T/trivy_${T}_checksums.txt"
+          grep " trivy_${T}_Linux-64bit.tar.gz$" "trivy_${T}_checksums.txt" | sha256sum -c -
+          tar xzf "trivy_${T}_Linux-64bit.tar.gz" -C bin trivy
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v$G/gitleaks_${G}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v$G/gitleaks_${G}_checksums.txt"
+          grep " gitleaks_${G}_linux_x64.tar.gz$" "gitleaks_${G}_checksums.txt" | sha256sum -c -
+          tar xzf "gitleaks_${G}_linux_x64.tar.gz" -C bin gitleaks
+          python3 -m venv zz
+          echo "zizmor==1.33.1 --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151" > zz.txt
+          zz/bin/pip install --quiet --only-binary :all: --require-hashes -r zz.txt
+          ln -s "$RUNNER_TEMP/zz/bin/zizmor" bin/zizmor
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: sigstore/cosign-installer@v3
+      - name: Install Opengrep (signature-verified)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP" && O=v2.1.0 F=opengrep_linux_x86
+          for x in "" .cert .sig; do curl -sSfLO "https://github.com/opengrep/opengrep/releases/download/$O/$F$x"; done
+          cosign verify-blob --certificate "$F.cert" --signature "$F.sig" \
+            --certificate-identity-regexp '^https://github.com/opengrep/opengrep/' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$F"
+          install -m 0755 "$F" bin/opengrep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install the published MCP server and an MCP client
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/client" && cd "$RUNNER_TEMP/client"
+          npm init -y > /dev/null
+          npm install --silent "@arvyx/mcp@$VERSION" @modelcontextprotocol/sdk
+          cat > probe.mjs <<'JS'
+          import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+          import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+          const [want, must] = process.argv.slice(2);
+          const client = new Client({ name: "qa-probe", version: "1" });
+          await client.connect(new StdioClientTransport({ command: "node",
+            args: [process.env.RUNNER_TEMP + "/client/node_modules/@arvyx/mcp/index.js"], env: process.env }));
+          const r = await client.callTool({ name: "arvyx_predeploy_check", arguments: { path: process.env.GITHUB_WORKSPACE } },
+            undefined, { timeout: 300000 });
+          const text = r.content.map((c) => c.text).join("\n");
+          console.log(text);
+          await client.close();
+          const ok = !r.isError && text.includes("Pre-deploy check: " + want) && (!must || text.includes(must));
+          console.log(ok ? "QA OK" : "QA FAILED: expected " + want + (must ? " mentioning " + must : ""));
+          process.exit(ok ? 0 : 1);
+          JS
+      - name: "A: main as it is -> OK TO SHIP"
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+          ARVYX_DEFAULT_BRANCH: main
+        run: node "$RUNNER_TEMP/client/probe.mjs" "OK TO SHIP" "Already open"
+      - name: "B: a branch adding a command injection -> DO NOT SHIP"
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+          ARVYX_DEFAULT_BRANCH: main
+        run: |
+          git checkout -q -b predeploy-qa
+          printf '%s\n' 'const { exec } = require("child_process");' \
+            'module.exports = (req, res) => exec("nslookup " + req.query.name, (e, out) => res.send(out));' > lookup.js
+          git add lookup.js && git -c user.name=qa -c user.email=qa@example.com commit -qm "QA: vulnerable lookup"
+          node "$RUNNER_TEMP/client/probe.mjs" "DO NOT SHIP" "lookup.js"
