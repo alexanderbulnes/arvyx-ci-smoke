@@ -28,7 +28,12 @@ jobs:
         run: |
           api() { curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$@"; }
           api "https://api.arvyx.site/api/mcp/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
-          api -X POST "https://api.arvyx.site/api/mcp/issues/$ISSUE/in-progress" > /dev/null
+          status=$(jq -r .status "$RUNNER_TEMP/issue.json")
+          case "$status" in
+            open) api -X POST "https://api.arvyx.site/api/mcp/issues/$ISSUE/in-progress" > /dev/null ;;
+            in_progress) ;;   # a rerun, or someone already started it
+            *) echo "Issue is $status: nothing to fix"; exit 1 ;;
+          esac
           {
             echo "Fix this Arvyx security issue in the repository with the smallest change that fixes it."
             echo "Edit files only: do not commit, push or open anything. Never print or write secret values, and never"
