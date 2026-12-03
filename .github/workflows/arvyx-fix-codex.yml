@@ -1,0 +1,89 @@
+# Actions tab → "Arvyx fix with Codex" → Run workflow → paste the Arvyx issue id.
+name: Arvyx fix with Codex
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Arvyx issue id (from the issue page or arvyx_issues)
+        required: true
+permissions: {}
+jobs:
+  codex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check the issue id
+        env:
+          ISSUE: ${{ inputs.issue }}
+        run: '[[ "$ISSUE" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || { echo "Not an Arvyx issue id"; exit 1; }'
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the issue and mark it in progress
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+          ISSUE: ${{ inputs.issue }}
+        run: |
+          api() { curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$@"; }
+          api "https://api.arvyx.site/api/mcp/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
+          api -X POST "https://api.arvyx.site/api/mcp/issues/$ISSUE/in-progress" > /dev/null
+          {
+            echo "Fix this Arvyx security issue in the repository with the smallest change that fixes it."
+            echo "Edit files only: do not commit, push or open anything. Never print or write secret values, and never"
+            echo "say the issue is fixed: only the next Arvyx scan of the default branch verifies it."
+            echo
+            jq '{severity, title, description, remediation, location, evidence}' "$RUNNER_TEMP/issue.json"
+          } > .arvyx-fix-prompt.md
+      - uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}   # your own OpenAI key; Arvyx never sees it
+          permission-profile: ":workspace"
+          prompt-file: .arvyx-fix-prompt.md
+      - name: Save the change
+        run: |
+          rm -f .arvyx-fix-prompt.md
+          git -c core.hooksPath=/dev/null add -A
+          git -c core.hooksPath=/dev/null diff --cached --binary --no-ext-diff --no-textconv > "$RUNNER_TEMP/fix.patch"
+          [ -s "$RUNNER_TEMP/fix.patch" ] || { echo "Codex made no change"; exit 1; }
+          git diff --cached --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arvyx-fix
+          path: ${{ runner.temp }}/fix.patch
+  pull-request:
+    needs: codex
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write         # push the fix branch (never merges; protect your default branch)
+      pull-requests: write    # open the pull request for review
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: arvyx-fix
+          path: ${{ runner.temp }}
+      - name: Open the pull request and mark the issue submitted
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ inputs.issue }}
+          RUN: ${{ github.run_id }}
+        run: |
+          branch="arvyx-fix/${ISSUE:0:8}-$RUN"
+          title=$(curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" \
+            "https://api.arvyx.site/api/mcp/issues/$ISSUE" | jq -r .title)
+          git checkout -b "$branch"
+          git apply --index "$RUNNER_TEMP/fix.patch"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "Arvyx fix: $title" -m "Arvyx issue $ISSUE (prepared by Codex)"
+          gh auth setup-git   # push with the job token only here, not stored in .git/config
+          git push -u origin "$branch"
+          url=$(gh pr create --head "$branch" --title "Arvyx fix: $title" \
+            --body "Fixes Arvyx issue $ISSUE. Prepared by Codex; review before merging. The next Arvyx scan of the default branch verifies it.")
+          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" '{commit: $c, pr_url: $u}' |
+            curl -sS --fail-with-body -X POST -H "Authorization: Bearer $ARVYX_API_KEY" -H "Content-Type: application/json" \
+              --data @- "https://api.arvyx.site/api/mcp/issues/$ISSUE/fix-submitted"
