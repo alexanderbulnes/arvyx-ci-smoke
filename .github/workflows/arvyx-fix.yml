@@ -1,6 +1,6 @@
-# .github/workflows/arvyx-fix.yml
+# .github/workflows/arvyx-fix-qa-stub.yml (temporary QA variant)
 # Actions tab → "Arvyx fix with Claude" → Run workflow → paste the Arvyx issue id.
-name: Arvyx fix with Claude
+name: Arvyx fix QA stub (no model)
 on:
   workflow_dispatch:
     inputs:
@@ -54,15 +54,10 @@ jobs:
           path: ${{ runner.temp }}/issue
       - name: Hand the issue to Claude
         run: mv "$RUNNER_TEMP/issue/arvyx-fix-prompt.md" .arvyx-fix-prompt.md
-      - uses: anthropics/claude-code-action@v1
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}   # your own Claude key; Arvyx never sees it
-          github_token: ${{ github.token }}   # read-only here: no GitHub App to install
-          prompt: Read .arvyx-fix-prompt.md and do what it says. Edit files only.
-          claude_args: |
-            --permission-mode default
-            --allowedTools "Read,Edit,Write,Glob,Grep"
-            --disallowedTools "Bash,WebFetch,WebSearch"
+      - name: QA stand-in for Claude (fixed edit, no model)
+        run: |
+          cat .arvyx-fix-prompt.md
+          sed -i 's/const { exec } = require("child_process");/const { execFile } = require("child_process");/; s/exec("ping -c 2 " + req.query.host, /execFile("ping", ["-c", "2", String(req.query.host)], /' ping.js
       - name: Save the change
         run: |
           rm -f .arvyx-fix-prompt.md
