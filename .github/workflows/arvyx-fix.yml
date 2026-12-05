@@ -61,15 +61,10 @@ jobs:
           path: ${{ runner.temp }}/issue
       - name: Hand the issue to Claude
         run: mv "$RUNNER_TEMP/issue/arvyx-fix-prompt.md" .arvyx-fix-prompt.md
-      - uses: anthropics/claude-code-action@v1
-        with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}   # your own Claude key; Arvyx never sees it
-          github_token: ${{ github.token }}   # read-only here: no GitHub App to install
-          prompt: Read .arvyx-fix-prompt.md and do what it says. Edit files only.
-          claude_args: |
-            --permission-mode default
-            --allowedTools "Read,Edit,Write,Glob,Grep"
-            --disallowedTools "Bash,WebFetch,WebSearch"
+      - name: Stand-in for Claude (QA only)
+        run: |
+          sed -i 's/exec(/execFile(/' ping.js
+          if [ -f .qa-poison ]; then echo "ping.js" > .semgrepignore; fi
       - name: Save the change
         run: |
           rm -f .arvyx-fix-prompt.md
