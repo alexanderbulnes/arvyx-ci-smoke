@@ -163,13 +163,13 @@ jobs:
           cd "$RUNNER_TEMP"   # npx runs outside the checkout: an .npmrc in the change cannot redirect it
           # Scanned as the fix branch: a preview that never changes issue state in Arvyx.
           code=0
-          ARVYX_BRANCH="$BRANCH" GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" npx -y -p @arvyx/mcp@0.6 arvyx-scan "$GITHUB_WORKSPACE" --trigger ci --json --fail-on high > scan.json || code=$?
+          ARVYX_BRANCH="$BRANCH" GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" npx -y -p @arvyx/mcp@0.7 arvyx-scan "$GITHUB_WORKSPACE" --issues "$ISSUE" --trigger ci --json --fail-on high > scan.json || code=$?
           if [ "$code" = 1 ]; then
             jq -r '.new_issues[] | "::error::New [\(.severity)] \(.title)"' scan.json
             echo "The change adds high/critical issues: no pull request."; exit 1
           fi
           [ "$code" = 0 ] || exit "$code"
-          if jq -e --arg i "$ISSUE" 'any(.fixed_issues[]?; .id == $i)' scan.json > /dev/null; then
+          if jq -e --arg i "$ISSUE" 'any(.verdicts[]?; .issue_id == $i and .verdict == "would_fix")' scan.json > /dev/null; then
             echo "Arvyx re-scan of this branch: the issue is no longer found (the default-branch scan after merge verifies it)." > verdict.txt
           else
             echo "Arvyx re-scan of this branch could not confirm the fix (a live-site issue, or an incomplete change): check it before merging." > verdict.txt
