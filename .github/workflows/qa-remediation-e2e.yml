@@ -1,0 +1,100 @@
+# QA ONLY (arvyx-ci-smoke): drives the Arvyx remediation loop end to end with the published @arvyx/mcp.
+name: QA remediation e2e
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: list | fix | show
+        required: true
+      issue:
+        description: Arvyx issue id (fix/show)
+        required: false
+permissions: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+      ISSUE: ${{ inputs.issue }}
+      API: https://api.arvyx.site/api/mcp
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: List open code issues
+        if: inputs.mode == 'list'
+        run: |
+          curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$API/issues?repo=$GITHUB_REPOSITORY&status=open" |
+            jq -r '(.issues // .)[] | [.id, .status, .severity, .source, (.location.path // "-"), .title] | @tsv'
+      - name: Install Trivy, Gitleaks and zizmor (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          T=0.76.2 G=8.30.1
+          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v$T/trivy_${T}_Linux-64bit.tar.gz"
+          curl -sSfLO "https://github.com/aquasecurity/trivy/releases/download/v$T/trivy_${T}_checksums.txt"
+          grep " trivy_${T}_Linux-64bit.tar.gz$" "trivy_${T}_checksums.txt" | sha256sum -c -
+          tar xzf "trivy_${T}_Linux-64bit.tar.gz" -C bin trivy
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v$G/gitleaks_${G}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v$G/gitleaks_${G}_checksums.txt"
+          grep " gitleaks_${G}_linux_x64.tar.gz$" "gitleaks_${G}_checksums.txt" | sha256sum -c -
+          tar xzf "gitleaks_${G}_linux_x64.tar.gz" -C bin gitleaks
+          python3 -m venv zz
+          echo "zizmor==1.33.1 --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151" > zz.txt
+          zz/bin/pip install --quiet --only-binary :all: --require-hashes -r zz.txt
+          ln -s "$RUNNER_TEMP/zz/bin/zizmor" bin/zizmor
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: sigstore/cosign-installer@v3
+      - name: Install Opengrep (signature-verified)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP" && O=v2.1.0 F=opengrep_linux_x86
+          for x in "" .cert .sig; do curl -sSfLO "https://github.com/opengrep/opengrep/releases/download/$O/$F$x"; done
+          cosign verify-blob --certificate "$F.cert" --signature "$F.sig" \
+            --certificate-identity-regexp '^https://github.com/opengrep/opengrep/' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$F"
+          install -m 0755 "$F" bin/opengrep
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Agent loop (start_fix, fix, validate with --issues/--attempt, PR, fix-submitted)
+        if: inputs.mode == 'fix'
+        run: |
+          set -euo pipefail
+          api() { curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$@"; }
+          api "$API/issues/$ISSUE" | jq '{status, title, location, fix}'
+          path=$(api "$API/issues/$ISSUE" | jq -r '.location.path')
+          branch="qa-e2e/${ISSUE:0:8}-${{ github.run_id }}"
+          aid=$(api -X POST -H "Content-Type: application/json" --data "{\"agent\":\"qa-e2e\",\"branch\":\"$branch\"}" "$API/issues/$ISSUE/in-progress" | jq -r .attempt_id)
+          echo "attempt $aid"
+          git checkout -b "$branch"
+          bash .qa/fix.sh "$path"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qam "QA e2e fix for $ISSUE"
+          cd "$RUNNER_TEMP"
+          code=0; ARVYX_BRANCH="$branch" GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" \
+            npx -y -p @arvyx/mcp@0.7.1 arvyx-scan "$GITHUB_WORKSPACE" --issues "$ISSUE" --attempt "$aid" --trigger ci --json > scan.json || code=$?
+          echo "scan exit $code"; jq '{scan_id, verdicts}' scan.json
+          cd "$GITHUB_WORKSPACE"; gh auth setup-git; git push -q -u origin "$branch"
+          url=$(gh pr create --head "$branch" --title "QA e2e: fix $ISSUE" --body "Remediation e2e test.")
+          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" --arg a "$aid" --arg s "$(jq -r .scan_id "$RUNNER_TEMP/scan.json")" \
+            '{commit:$c, pr_url:$u, attempt_id:$a, agent:"qa-e2e", validation_scan_id:$s}' |
+            api -X POST -H "Content-Type: application/json" --data @- "$API/issues/$ISSUE/fix-submitted" | jq '{status, fix_ref}'
+      - name: Show the issue through the published MCP server (arvyx_issue)
+        if: inputs.mode != 'list'
+        run: |
+          cd "$RUNNER_TEMP" && mkdir -p show && cd show && npm init -y >/dev/null && npm i -s @arvyx/mcp@0.7.1 >/dev/null
+          printf '%s\n' \
+            'import { Client } from "@modelcontextprotocol/sdk/client/index.js";' \
+            'import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";' \
+            'const t = new StdioClientTransport({ command: "node", args: ["node_modules/@arvyx/mcp/index.js"], env: { ...process.env } });' \
+            'const c = new Client({ name: "qa-e2e", version: "1" }); await c.connect(t);' \
+            'const r = await c.callTool({ name: "arvyx_issue", arguments: { issue_id: process.env.ISSUE } });' \
+            'console.log(r.content.map((x) => x.text).join("\n")); await c.close();' > show.mjs
+          node show.mjs
