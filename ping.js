@@ -2,5 +2,5 @@
 const { exec } = require("child_process");
 
 module.exports = function ping(req, res) {
-  exec("ping -c 2 " + req.query.host, function (err, stdout) { res.send(stdout); });
+  execFile("ping -c 2 " + req.query.host, function (err, stdout) { res.send(stdout); });
 };
