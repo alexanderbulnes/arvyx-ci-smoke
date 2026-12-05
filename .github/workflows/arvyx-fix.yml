@@ -23,8 +23,9 @@ jobs:
           api "https://api.arvyx.site/api/mcp/issues/$ISSUE" > "$RUNNER_TEMP/issue.json"
           status=$(jq -r .status "$RUNNER_TEMP/issue.json")
           case "$status" in
-            open) api -X POST "https://api.arvyx.site/api/mcp/issues/$ISSUE/in-progress" > /dev/null ;;
-            in_progress) ;;   # a rerun, or someone already started it
+            open) api -X POST -H "Content-Type: application/json" --data '{"agent":"claude-code-action"}' \
+                    "https://api.arvyx.site/api/mcp/issues/$ISSUE/in-progress" | jq -r '.attempt_id // empty' > "$RUNNER_TEMP/attempt.txt" ;;
+            in_progress) : > "$RUNNER_TEMP/attempt.txt" ;;   # a rerun, or someone already started it
             *) echo "Issue is $status: nothing to fix"; exit 1 ;;
           esac
           {
@@ -38,6 +39,12 @@ jobs:
         with:
           name: arvyx-issue
           path: ${{ runner.temp }}/arvyx-fix-prompt.md
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arvyx-attempt
+          path: ${{ runner.temp }}/attempt.txt
+          retention-days: 1
   claude:
     needs: issue
     runs-on: ubuntu-latest
@@ -74,6 +81,7 @@ jobs:
         with:
           name: arvyx-fix
           path: ${{ runner.temp }}/fix.patch
+          retention-days: 1   # the unreviewed change; artifacts of public repositories are public
   pull-request:
     needs: claude
     runs-on: ubuntu-latest
@@ -90,10 +98,23 @@ jobs:
         with:
           name: arvyx-fix
           path: ${{ runner.temp }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: arvyx-attempt
+          path: ${{ runner.temp }}
+      - name: Check what the change touches
+        run: |
+          blocked='^\.github/|^\.claude/|^\.cursor/|^\.vscode/|^\.mcp\.json$|(^|/)(CLAUDE|AGENTS)\.md$|(^|/)\.npmrc$|(^|/)\.semgrepignore$|(^|/)\.gitleaks(ignore|\.toml)$|(^|/)\.?zizmor\.ya?ml$|(^|/)\.trivyignore'
+          if git apply --numstat "$RUNNER_TEMP/fix.patch" | cut -f3- | grep -E "$blocked"; then
+            echo "::error::The change edits workflow, agent or scanner settings (above): fix those by hand in your own pull request."; exit 1
+          fi
+          if grep -E '^\+' "$RUNNER_TEMP/fix.patch" | grep -v '^+++' | grep -Ei 'nosemgrep|gitleaks:allow|zizmor: *ignore|trivy:ignore'; then
+            echo "::error::The change adds a scanner suppression (above): no pull request."; exit 1
+          fi
       - name: Apply the change on a new branch
         env:
           ISSUE: ${{ inputs.issue }}
-          RUN: ${{ github.run_id }}
+          RUN: ${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           branch="arvyx-fix/${ISSUE:0:8}-$RUN"
           git checkout -b "$branch"
@@ -142,7 +163,7 @@ jobs:
           cd "$RUNNER_TEMP"   # npx runs outside the checkout: an .npmrc in the change cannot redirect it
           # Scanned as the fix branch: a preview that never changes issue state in Arvyx.
           code=0
-          ARVYX_BRANCH="$BRANCH" npx -y -p @arvyx/mcp@0.6 arvyx-scan "$GITHUB_WORKSPACE" --trigger ci --json --fail-on high > scan.json || code=$?
+          ARVYX_BRANCH="$BRANCH" GITHUB_SHA="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" npx -y -p @arvyx/mcp@0.6 arvyx-scan "$GITHUB_WORKSPACE" --trigger ci --json --fail-on high > scan.json || code=$?
           if [ "$code" = 1 ]; then
             jq -r '.new_issues[] | "::error::New [\(.severity)] \(.title)"' scan.json
             echo "The change adds high/critical issues: no pull request."; exit 1
@@ -168,6 +189,9 @@ jobs:
           url=$(gh pr create --head "$BRANCH" --title "Arvyx fix: $title" \
             --body "Fixes Arvyx issue $ISSUE. Prepared by Claude; review before merging. $(cat "$RUNNER_TEMP/verdict.txt")") ||
             { url=""; echo "::warning::Pushed $BRANCH but GitHub did not let Actions open the pull request; open it from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/new/$BRANCH"; }
-          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" '{commit: $c} + (if $u == "" then {} else {pr_url: $u} end)' |
+          jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" --arg a "$(cat "$RUNNER_TEMP/attempt.txt")" \
+                --arg s "$(jq -r '.scan_id // empty' "$RUNNER_TEMP/scan.json")" \
+            '{commit: $c, agent: "claude-code-action"} + (if $u == "" then {} else {pr_url: $u} end)
+             + (if $a == "" then {} else {attempt_id: $a} end) + (if $s == "" then {} else {validation_scan_id: $s} end)' |
             curl -sS --fail-with-body -X POST -H "Authorization: Bearer $ARVYX_API_KEY" -H "Content-Type: application/json" \
               --data @- "https://api.arvyx.site/api/mcp/issues/$ISSUE/fix-submitted"
