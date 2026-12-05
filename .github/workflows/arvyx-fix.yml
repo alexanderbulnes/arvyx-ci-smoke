@@ -37,5 +37,5 @@ jobs:
             request URL. Never merge, never push to the default branch, never print or commit secret values, and never
             say the issue is fixed: only the next Arvyx scan of the default branch verifies it.
           claude_args: |
-            --mcp-config '{"mcpServers":{"arvyx":{"command":"npx","args":["-y","-p","@arvyx/mcp@0.5","arvyx-mcp"],"env":{"ARVYX_API_KEY":"${ARVYX_API_KEY}"}}}}'
+            --mcp-config '{"mcpServers":{"arvyx":{"command":"npx","args":["-y","-p","@arvyx/mcp@0.6","arvyx-mcp"],"env":{"ARVYX_API_KEY":"${ARVYX_API_KEY}"}}}}'
             --allowedTools "mcp__arvyx__arvyx_issue,mcp__arvyx__arvyx_fix,mcp__arvyx__arvyx_start_fix,mcp__arvyx__arvyx_mark_fix_submitted,Read,Edit,Write,Glob,Grep,Bash(git checkout -b:*),Bash(git add:*),Bash(git commit:*),Bash(git push -u origin arvyx-fix/:*),Bash(gh pr create:*)"
