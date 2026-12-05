@@ -58,4 +58,4 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}   # posts the PR comment; never sent to Arvyx
         # Pull requests scan what they change (--changed) and fail only on NEW or REGRESSED
         # high/critical issues they would introduce.
-        run: npx -y -p @arvyx/mcp@0.4 arvyx-scan --trigger ci ${{ github.event_name == 'pull_request' && '--changed --fail-on high' || '--fail-on none' }}
+        run: npx -y -p @arvyx/mcp@0.6.3 arvyx-scan --trigger ci ${{ github.event_name == 'pull_request' && '--changed --fail-on high' || '--fail-on none' }}
