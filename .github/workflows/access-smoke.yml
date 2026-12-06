@@ -1,0 +1,124 @@
+# QA only (Arvyx's own regression check): the PUBLISHED @arvyx/mcp scans a scratch repo and runs its access tests against
+# a small app on this runner, vulnerable first and then fixed. Everything must be found, then verified fixed.
+# No real tokens: the test users' JWTs are made here with a key that exists only during the run.
+name: Access tests smoke
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "@arvyx/mcp version"
+        default: "0.11.0"
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Scan the vulnerable app, fix it, scan again
+        env:
+          ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qa" && cd "$RUNNER_TEMP/qa"
+          npm init -y >/dev/null && npm install --silent --no-audit --no-fund "@arvyx/mcp@$VERSION"
+          cat > probe.mjs <<'JS'
+          import { execFileSync, spawnSync } from "node:child_process";
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          import http from "node:http";
+          import path from "node:path";
+
+          const KEY = crypto.randomBytes(32), now = Math.floor(Date.now() / 1000);
+          const b64 = (x) => Buffer.from(x).toString("base64url");
+          const sign = (s) => crypto.createHmac("sha256", KEY).update(s).digest("base64url");
+          const jwt = (claims) => { const s = `${b64('{"alg":"HS256","typ":"JWT"}')}.${b64(JSON.stringify(claims))}`; return `${s}.${sign(s)}`; };
+          let safe = false;
+          const out = new Set();   // signed-out tokens
+          const user = (req) => {
+            const t = (req.headers.authorization || "").replace("Bearer ", "");
+            try {
+              const [h, p, s] = t.split("."), c = JSON.parse(Buffer.from(p, "base64url"));
+              if (safe && (sign(`${h}.${p}`) !== s || !(c.exp > Date.now() / 1000) || out.has(t))) return null;
+              return c.sub;
+            } catch { return null; }
+          };
+          const ORDERS = [{ id: 1, owner: "ann", total: 42 }];
+          const app = http.createServer((req, res) => {
+            const u = user(req), send = (code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+            req.resume();
+            if (req.url === "/api/auth/logout" && req.method === "POST") { if (safe) out.add((req.headers.authorization || "").slice(7)); return send(200, { ok: true }); }
+            if (req.url === "/api/me") return u ? send(200, { id: u, name: `user ${u}` }) : send(401, { error: "sign in" });
+            if (req.url === "/api/orders") return !safe || u === "ann" ? send(200, ORDERS) : u ? send(200, []) : send(401, { error: "sign in" });
+            if (req.url === "/api/orders/1") return u === "ann" || (u && !safe) ? send(200, ORDERS[0]) : send(u ? 404 : 401, { error: "not found" });
+            send(404, { error: "not found" });
+          });
+          await new Promise((r) => app.listen(0, "127.0.0.1", r));
+
+          const repo = path.resolve("shop");
+          const put = (f, text) => { fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true }); fs.writeFileSync(path.join(repo, f), text); };
+          const DB = (host) => `DATABASE_URL=postgres://app:pw@${host}.qa-db.net/shop\n`;
+          put(".gitignore", ".env*\n");
+          put(".env.local", DB("main")); put(".env.production", DB("main"));
+          put("infra/terraform.tfstate", JSON.stringify({ version: 4, resources: [{ type: "null_resource", name: "x", instances: [] }] }));
+          put("docker-compose.prod.yml", "services:\n  db:\n    image: postgres:17\n    ports:\n      - \"5432:5432\"\n");
+          put("supabase/config.toml", "[functions.chat]\nverify_jwt = false\n");
+          put("supabase/functions/chat/index.ts", "Deno.serve(async (req) => new Response(await req.text()));\n");
+          put("supabase/migrations/1_init.sql", `create table public.profiles (id uuid primary key, email text);
+          alter table public.profiles enable row level security;
+          create policy "admins" on public.profiles for select using ((auth.jwt() -> 'user_metadata' ->> 'role') = 'admin');
+          create view public.members as select id, email from public.profiles;\n`);
+          put("arvyx.access.json", JSON.stringify({ target: `http://127.0.0.1:${app.address().port}`, private: ["/api/me", "/api/orders"],
+            owned_by_a: ["/api/orders/1"], logout: "/api/auth/logout" }));
+          const git = (...a) => execFileSync("git", ["-c", "user.name=qa", "-c", "user.email=qa@example.com", ...a], { cwd: repo, stdio: "ignore" });
+          git("init", "-b", "main"); git("add", "-A"); git("commit", "-m", "init");
+
+          const fails = [];
+          const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? ` — ${extra}` : ""}`); if (!ok) fails.push(name); };
+          const tokens = {};
+          const scan = async () => {
+            const env = { ...process.env, ARVYX_REPO: "arvyx-qa/access-smoke", ARVYX_BRANCH: "main", ARVYX_DEFAULT_BRANCH: "main",
+              ...Object.fromEntries(Object.entries(tokens).map(([k, v]) => [`ARVYX_ACCESS_TOKEN_${k}`, v])) };
+            // async: the app being tested runs in this same process
+            const { spawn } = await import("node:child_process");
+            const p = spawn("node_modules/.bin/arvyx-scan", [repo, "--json"], { env });
+            let stdout = "", stderr = "";
+            p.stdout.on("data", (d) => { stdout += d; }); p.stderr.on("data", (d) => { stderr += d; });
+            await new Promise((r) => p.on("close", r));
+            check("no token is printed", !Object.values(tokens).some((t) => (stdout + stderr).includes(t)));
+            try { return JSON.parse(stdout); } catch { console.log(stderr.slice(-1500), stdout.slice(0, 500)); return {}; }
+          };
+          const mint = (life) => Object.assign(tokens, { A: jwt({ sub: "ann", ...life }), B: jwt({ sub: "bob", ...life }),
+            LOGOUT: jwt({ sub: "ann", n: 1, ...life }), EXPIRED: jwt({ sub: "ann", exp: now - 3600 }) });
+          const EXPECTED = ["Private route answers without signing in (/api/orders)", "One user can read another user's data (/api/orders/1)",
+            "A tampered session token is accepted", "Signing out does not end the session", "An expired session token is accepted", "Session tokens last too long",
+            "Supabase view ignores Row Level Security", "Supabase policy trusts data users can edit", "Supabase edge function has no access check",
+            "Development and production use the same database", "Terraform state committed to git", "Production compose file publishes a database port"];
+
+          mint({});
+          const bad = await scan(), active = [...(bad.new_issues || []), ...(bad.issues || []), ...(bad.regressed_issues || [])].map((i) => i.title).join("\n");
+          console.log("access engine:", JSON.stringify(bad.tools?.access));
+          for (const t of EXPECTED) check(`found: ${t}`, active.includes(t));
+
+          safe = true; mint({ iat: now, exp: now + 7200 });
+          put(".env.local", DB("dev"));
+          put("docker-compose.prod.yml", "services:\n  db:\n    image: postgres:17\n    ports:\n      - \"127.0.0.1:5432:5432\"\n");
+          put("supabase/config.toml", "[functions.chat]\nverify_jwt = true\n");
+          put("supabase/migrations/2_fix.sql", `drop policy "admins" on public.profiles;
+          create policy "own" on public.profiles for select using (auth.uid() = id);
+          alter view public.members set (security_invoker = on);\n`);
+          git("rm", "--cached", "infra/terraform.tfstate"); fs.appendFileSync(path.join(repo, ".gitignore"), "*.tfstate*\n");
+          git("add", "-A"); git("commit", "-m", "fix");
+          const good = await scan(), fixed = (good.fixed_issues || []).map((i) => i.title).join("\n");
+          console.log("access engine:", JSON.stringify(good.tools?.access));
+          for (const t of EXPECTED) check(`verified fixed: ${t}`, fixed.includes(t));
+          check("nothing new on the fixed app", good.new === 0 && good.open === 0, `new ${good.new}, open ${good.open}`);
+          app.closeAllConnections(); app.close();
+          console.log(fails.length ? `QA FAILED: ${fails.join("; ")}` : "QA OK");
+          process.exit(fails.length ? 1 : 0);
+          JS
+          node probe.mjs
