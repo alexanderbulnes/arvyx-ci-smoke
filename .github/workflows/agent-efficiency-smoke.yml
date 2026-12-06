@@ -88,8 +88,16 @@ jobs:
           check("events hold no headers/bodies", leaky.length === 0);
 
           // 4. Own-scan cancel: start a scan without waiting, cancel it with the MCP tool.
-          const st = await api("POST", "/scan", { target: domain, force: true });
-          check("start scan for cancel", st.status === 200 && !st.body.reused, `${st.status}`);
+          // Another scan of the domain (e.g. scheduled monitoring) may be running: wait for it, up to 3 min.
+          let st;
+          for (let i = 0; i < 36; i++) {
+            st = await api("POST", "/scan", { target: domain, force: true });
+            if (st.status !== 409) break;
+            if (i === 0) console.log(`start for cancel: 409 ${JSON.stringify(st.body)}; waiting for the running scan`);
+            await new Promise((r) => setTimeout(r, 5000));
+          }
+          check("start scan for cancel", st.status === 200 && !st.body.reused, `${st.status} ${JSON.stringify(st.body)}`);
+          if (st.status !== 200) { await client.close(); console.log(`QA FAILED: ${[...fails].join("; ")}`); process.exit(1); }
           const c = await call("arvyx_cancel_scan", { scan_id: st.body.scan_id });
           console.log("--- cancel\n" + c.text + "\n---");
           check("own scan cancelled", !c.err && (c.text.includes("cancelled") || c.text.includes("already finished")));
@@ -114,6 +122,7 @@ jobs:
           console.log(fails.length ? `QA FAILED: ${fails.join("; ")}` : "QA OK");
           process.exit(fails.length ? 1 : 0);
           JS
+          set -o pipefail
           node probe.mjs | tee probe.log
           grep -oE "QA domain known — [^ ]+" probe.log | awk '{print $NF}' > domain.txt
       - name: Express telemetry snippet delivers events to production
