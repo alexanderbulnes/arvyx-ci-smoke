@@ -67,6 +67,26 @@ jobs:
           check("QA domain known", !!domain, domain || "no input and no open live issue");
           if (!domain) { await client.close(); process.exit(1); }
 
+          // 1. Own-scan cancel (first: arvyx.site's firewall refuses our servers for a few minutes after a full scan): start a scan without waiting, cancel it with the MCP tool.
+          // Another scan of the domain (e.g. scheduled monitoring) may be running: wait for it, up to 3 min.
+          let st;
+          for (let i = 0; i < 36; i++) {
+            st = await api("POST", "/scan", { target: domain, force: true });
+            if (st.status !== 409) break;
+            if (i === 0) console.log(`start for cancel: 409 ${JSON.stringify(st.body)}; waiting for the running scan`);
+            await new Promise((r) => setTimeout(r, 5000));
+          }
+          check("start scan for cancel", st.status === 200 && !st.body.reused, `${st.status} ${JSON.stringify(st.body)}`);
+          if (st.status !== 200) { await client.close(); console.log(`QA FAILED: ${[...fails].join("; ")}`); process.exit(1); }
+          const c = await call("arvyx_cancel_scan", { scan_id: st.body.scan_id });
+          console.log("--- cancel\n" + c.text + "\n---");
+          check("own scan cancelled", !c.err && (c.text.includes("cancelled") || c.text.includes("already finished")));
+          let after;
+          for (let i = 0; i < 20; i++) { after = await api("GET", `/scan/${st.body.scan_id}`); if (after.body?.status !== "running" && after.body?.status !== "queued") break; await new Promise((r) => setTimeout(r, 1500)); }
+          check("cancelled scan never reads as completed", c.text.includes("already finished") || after.body?.status === "failed", after.body?.status);
+          const c2 = await call("arvyx_cancel_scan", { scan_id: st.body.scan_id });
+          check("second cancel: nothing to cancel", !c2.err && c2.text.includes("already finished"), c2.text);
+
           // 1. Fresh scan (force), compact output.
           const s1 = await call("arvyx_scan", { target: domain, force: true });
           console.log("--- arvyx_scan force\n" + s1.text + "\n---");
@@ -86,26 +106,6 @@ jobs:
           check("scan events recorded", events.length > 0, `${events.length} events, kinds ${[...new Set(events.map((e) => e.kind))].join(",")}`);
           const leaky = events.filter((e) => /authorization|cookie|set-cookie|body/i.test(JSON.stringify(e.request || {}) + JSON.stringify(e.response || {}).replace(/"bytes"/g, "")));
           check("events hold no headers/bodies", leaky.length === 0);
-
-          // 4. Own-scan cancel: start a scan without waiting, cancel it with the MCP tool.
-          // Another scan of the domain (e.g. scheduled monitoring) may be running: wait for it, up to 3 min.
-          let st;
-          for (let i = 0; i < 36; i++) {
-            st = await api("POST", "/scan", { target: domain, force: true });
-            if (st.status !== 409) break;
-            if (i === 0) console.log(`start for cancel: 409 ${JSON.stringify(st.body)}; waiting for the running scan`);
-            await new Promise((r) => setTimeout(r, 5000));
-          }
-          check("start scan for cancel", st.status === 200 && !st.body.reused, `${st.status} ${JSON.stringify(st.body)}`);
-          if (st.status !== 200) { await client.close(); console.log(`QA FAILED: ${[...fails].join("; ")}`); process.exit(1); }
-          const c = await call("arvyx_cancel_scan", { scan_id: st.body.scan_id });
-          console.log("--- cancel\n" + c.text + "\n---");
-          check("own scan cancelled", !c.err && (c.text.includes("cancelled") || c.text.includes("already finished")));
-          let after;
-          for (let i = 0; i < 20; i++) { after = await api("GET", `/scan/${st.body.scan_id}`); if (after.body?.status !== "running" && after.body?.status !== "queued") break; await new Promise((r) => setTimeout(r, 1500)); }
-          check("cancelled scan never reads as completed", c.text.includes("already finished") || after.body?.status === "failed", after.body?.status);
-          const c2 = await call("arvyx_cancel_scan", { scan_id: st.body.scan_id });
-          check("second cancel: nothing to cancel", !c2.err && c2.text.includes("already finished"), c2.text);
 
           // 5. Targeted re-check: only the issue's module, no grade.
           if (live.length) {
