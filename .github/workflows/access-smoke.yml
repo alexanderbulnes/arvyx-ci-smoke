@@ -80,12 +80,12 @@ jobs:
           const fails = [];
           const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? ` — ${extra}` : ""}`); if (!ok) fails.push(name); };
           const tokens = {};
-          const scan = async () => {
+          const scan = async (...args) => {
             const env = { ...process.env, ARVYX_REPO: "arvyx-qa/access-smoke", ARVYX_BRANCH: "main", ARVYX_DEFAULT_BRANCH: "main",
               ...Object.fromEntries(Object.entries(tokens).map(([k, v]) => [`ARVYX_ACCESS_TOKEN_${k}`, v])) };
             // async: the app being tested runs in this same process
             const { spawn } = await import("node:child_process");
-            const p = spawn("node_modules/.bin/arvyx-scan", [repo, "--json"], { env });
+            const p = spawn("node_modules/.bin/arvyx-scan", [repo, "--json", ...args], { env });
             let stdout = "", stderr = "";
             p.stdout.on("data", (d) => { stdout += d; }); p.stderr.on("data", (d) => { stderr += d; });
             await new Promise((r) => p.on("close", r));
@@ -115,8 +115,13 @@ jobs:
           git("add", "-A"); git("commit", "-m", "fix");
           const good = await scan(), fixed = (good.fixed_issues || []).map((i) => i.title).join("\n");
           console.log("access engine:", JSON.stringify(good.tools?.access));
-          for (const t of EXPECTED) check(`verified fixed: ${t}`, fixed.includes(t));
-          check("nothing new on the fixed app", good.new === 0 && good.open === 0, `new ${good.new}, open ${good.open}`);
+          // A CI checkout normally has no developer .env files, so a CI scan must leave that one issue open.
+          const ENV = "Development and production use the same database";
+          for (const t of EXPECTED) check(t === ENV ? `left open by a CI scan: ${t}` : `verified fixed: ${t}`, fixed.includes(t) === (t !== ENV));
+          check("nothing new on the fixed app", good.new === 0 && good.open === 1, `new ${good.new}, open ${good.open}`);
+          tokens.LOGOUT = jwt({ sub: "ann", n: 2, iat: now, exp: now + 7200 });   // the first one was signed out
+          const dev = await scan("--trigger", "cli");
+          check(`verified fixed by a developer's scan: ${ENV}`, (dev.fixed_issues || []).some((i) => i.title.includes(ENV)) && dev.open === 0, `open ${dev.open}`);
           app.closeAllConnections(); app.close();
           console.log(fails.length ? `QA FAILED: ${fails.join("; ")}` : "QA OK");
           process.exit(fails.length ? 1 : 0);
