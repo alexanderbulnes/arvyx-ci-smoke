@@ -1,0 +1,37 @@
+# QA only: add a domain to the QA org (on the owner's attestation, relayed) or check its proof of control.
+name: QA domain setup
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: add | verify
+        required: true
+      domain:
+        description: domain the owner confirmed they own or may test
+        required: true
+      statement:
+        description: the owner's confirmation, in their words (add)
+        required: false
+permissions: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
+      MODE: ${{ inputs.mode }}
+      DOMAIN: ${{ inputs.domain }}
+      STATEMENT: ${{ inputs.statement }}
+    steps:
+      - name: Call the Arvyx API
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = add ]; then
+            body=$(jq -n --arg d "$DOMAIN" --arg s "$STATEMENT" '{domain: $d, attested: true, attested_by_user_statement: $s}')
+            path=domains
+          else
+            body=$(jq -n --arg d "$DOMAIN" '{domain: $d}')
+            path=domains/verify
+          fi
+          curl -sS --fail-with-body -X POST -H "Authorization: Bearer $ARVYX_API_KEY" -H "Content-Type: application/json" \
+            --data "$body" "https://api.arvyx.site/api/mcp/$path" | jq '{domain, status, verified, created, method, detail, verification_methods}'
