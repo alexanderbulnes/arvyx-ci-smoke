@@ -4,10 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: list | fix | show
+        description: list | fix | show | awaiting | release
         required: true
       issue:
         description: Arvyx issue id (fix/show)
+        required: false
+      domain:
+        description: verified domain (release)
         required: false
 permissions: {}
 jobs:
@@ -20,6 +23,7 @@ jobs:
     env:
       ARVYX_API_KEY: ${{ secrets.ARVYX_API_KEY }}
       ISSUE: ${{ inputs.issue }}
+      DOMAIN: ${{ inputs.domain }}
       API: https://api.arvyx.site/api/mcp
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -31,7 +35,7 @@ jobs:
         if: inputs.mode == 'list'
         run: |
           curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$API/issues?repo=$GITHUB_REPOSITORY&status=open" |
-            jq -r '(.issues // .)[] | [.id, .status, .severity, .source, (.location.path // "-"), .title] | @tsv'
+            jq -r '(if type == "array" then . else .issues end)[] | [.id, .status, .severity, .source, (.location.path // .location.domain // "-"), .title] | @tsv'
       - name: Install Trivy, Gitleaks and zizmor (pinned, checksum-verified)
         run: |
           set -euo pipefail
@@ -86,8 +90,20 @@ jobs:
           jq -n --arg c "$(git rev-parse HEAD)" --arg u "$url" --arg a "$aid" --arg s "$(jq -r .scan_id "$RUNNER_TEMP/scan.json")" \
             '{commit:$c, pr_url:$u, attempt_id:$a, agent:"qa-e2e", validation_scan_id:$s}' |
             api -X POST -H "Content-Type: application/json" --data @- "$API/issues/$ISSUE/fix-submitted" | jq '{status, fix_ref}'
+      - name: Fix attempts awaiting deploy, and who this key is
+        if: inputs.mode == 'awaiting' || inputs.mode == 'release'
+        run: |
+          curl -sS --fail-with-body -H "Authorization: Bearer $ARVYX_API_KEY" "$API/whoami" | jq -c '{org: .organization.name, scopes: .key.scopes}'
+          curl -sS -H "Authorization: Bearer $ARVYX_API_KEY" "$API/attempts/awaiting-deploy?repo=$GITHUB_REPOSITORY" | jq -c .
+      - uses: actions/setup-node@v4
+        if: inputs.mode == 'release'
+        with:
+          node-version: 20
+      - name: Release check of the deployed commit (records deployed fixes)
+        if: inputs.mode == 'release'
+        run: npx -y -p @arvyx/mcp@0.8.1 arvyx-scan verify-release "$DOMAIN" --fail-on high
       - name: Show the issue through the published MCP server (arvyx_issue)
-        if: inputs.mode != 'list'
+        if: (inputs.mode == 'show' || inputs.mode == 'fix' || inputs.mode == 'release') && inputs.issue != ''
         run: |
           cd "$RUNNER_TEMP" && mkdir -p show && cd show && npm init -y >/dev/null && npm i -s @arvyx/mcp@0.7.1 >/dev/null
           printf '%s\n' \
