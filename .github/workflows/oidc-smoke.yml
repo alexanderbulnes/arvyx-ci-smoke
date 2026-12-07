@@ -1,0 +1,66 @@
+# Checks GitHub's identity token and the hash-pinned scanner install. No secrets, no Arvyx API call. The token is never printed.
+name: Identity token and scanner install smoke
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Install the scanners (pinned by hash)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          get() { curl -sSfL -o "$2" "https://github.com/$3" && echo "$1  $2" | sha256sum -c -; }
+          get bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf trivy.tgz aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          get 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb gitleaks.tgz gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          get d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974 opengrep opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86
+          tar xzf trivy.tgz -C bin trivy
+          tar xzf gitleaks.tgz -C bin gitleaks
+          install -m 0755 opengrep bin/opengrep
+          python3 -m venv zz
+          echo "zizmor==1.33.1 --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151" > zz.txt
+          zz/bin/pip install --quiet --only-binary :all: --require-hashes -r zz.txt
+          ln -s "$RUNNER_TEMP/zz/bin/zizmor" bin/zizmor
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: The scanners run
+        run: trivy --version | head -1 && gitleaks version && opengrep --version && zizmor --version
+      - name: A replaced download stops the job
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP" && cp gitleaks.tgz tampered.tgz && echo x >> tampered.tgz
+          want=$(sha256sum gitleaks.tgz | cut -d" " -f1)
+          if echo "$want  tampered.tgz" | sha256sum -c - 2>/dev/null; then echo "FAIL tampered file accepted"; exit 1; fi
+          echo "PASS tampered file refused"
+      - name: Identity token
+        run: |
+          cat > "$RUNNER_TEMP/t.mjs" <<'JS'
+          import crypto from "node:crypto";
+          const aud = "https://api.arvyx.site";
+          const r = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(aud)}`, { headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
+          const token = (await r.json()).value;
+          console.log(`::add-mask::${token}`);
+          const [h, p, s] = token.split("."), dec = (x) => JSON.parse(Buffer.from(x, "base64url"));
+          const head = dec(h), c = dec(p), fails = [];
+          const keys = (await (await fetch("https://token.actions.githubusercontent.com/.well-known/jwks")).json()).keys;
+          const jwk = keys.find((k) => k.kid === head.kid);
+          const check = (n, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${n} ${extra}`); if (!ok) fails.push(n); };
+          check("RS256 and key id published", head.alg === "RS256" && !!jwk, `use=${jwk?.use} alg=${jwk?.alg} kty=${jwk?.kty} crit=${"crit" in head}`);
+          check("signature valid", crypto.verify("RSA-SHA256", Buffer.from(`${h}.${p}`), crypto.createPublicKey({ key: jwk, format: "jwk" }), Buffer.from(s, "base64url")));
+          check("issuer", c.iss === "https://token.actions.githubusercontent.com");
+          check("audience", c.aud === aud, typeof c.aud);
+          check("repository", c.repository === process.env.GITHUB_REPOSITORY);
+          check("repository_id", String(c.repository_id) === process.env.GITHUB_REPOSITORY_ID, typeof c.repository_id);
+          check("sha", c.sha === process.env.GITHUB_SHA);
+          check("ref", c.ref === "refs/heads/main");
+          check("event_name", c.event_name === "workflow_dispatch");
+          check("run_id and run_attempt", String(c.run_id) === process.env.GITHUB_RUN_ID && String(c.run_attempt) === process.env.GITHUB_RUN_ATTEMPT, `${typeof c.run_id} ${typeof c.run_attempt}`);
+          check("exp, nbf, iat are numbers", [c.exp, c.nbf, c.iat].every((x) => typeof x === "number"), `valid for ${c.exp - c.iat} s, starts ${c.iat - c.nbf} s before issue`);
+          console.log(`token length ${token.length}; job_workflow_ref present: ${!!c.job_workflow_ref}; runner_environment: ${c.runner_environment}`);
+          console.log(fails.length ? "QA FAILED" : "QA OK"); process.exit(fails.length ? 1 : 0);
+          JS
+          node "$RUNNER_TEMP/t.mjs"
