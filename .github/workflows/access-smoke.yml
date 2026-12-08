@@ -7,7 +7,7 @@ on:
     inputs:
       version:
         description: "@arvyx/mcp version"
-        default: "0.11.0"
+        default: "0.11.3"
 permissions:
   contents: read
 jobs:
@@ -75,13 +75,16 @@ jobs:
           put("arvyx.access.json", JSON.stringify({ target: `http://127.0.0.1:${app.address().port}`, private: ["/api/me", "/api/orders"],
             owned_by_a: ["/api/orders/1"], logout: "/api/auth/logout" }));
           const git = (...a) => execFileSync("git", ["-c", "user.name=qa", "-c", "user.email=qa@example.com", ...a], { cwd: repo, stdio: "ignore" });
-          git("init", "-b", "main"); git("add", "-A"); git("commit", "-m", "init");
+          // Only published code closes an issue (r77.1): the scratch repo pushes to its own remote.
+          git("init", "-b", "main"); git("init", "--bare", "-b", "main", path.resolve("origin.git")); git("remote", "add", "origin", path.resolve("origin.git"));
+          const publish = (m) => { git("add", "-A"); git("commit", "-m", m); git("push", "-u", "origin", "main"); };
+          publish("init");
 
           const fails = [];
           const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name}${extra ? ` — ${extra}` : ""}`); if (!ok) fails.push(name); };
           const tokens = {};
           const scan = async (...args) => {
-            const env = { ...process.env, ARVYX_REPO: "arvyx-qa/access-smoke", ARVYX_BRANCH: "main", ARVYX_DEFAULT_BRANCH: "main",
+            const env = { ...process.env, GITHUB_SHA: "" /* this job's commit, not the scratch repo's */, ARVYX_REPO: "arvyx-qa/access-smoke", ARVYX_BRANCH: "main", ARVYX_DEFAULT_BRANCH: "main",
               ...Object.fromEntries(Object.entries(tokens).map(([k, v]) => [`ARVYX_ACCESS_TOKEN_${k}`, v])) };
             // async: the app being tested runs in this same process
             const { spawn } = await import("node:child_process");
@@ -112,7 +115,7 @@ jobs:
           create policy "own" on public.profiles for select using (auth.uid() = id);
           alter view public.members set (security_invoker = on);\n`);
           git("rm", "--cached", "infra/terraform.tfstate"); fs.appendFileSync(path.join(repo, ".gitignore"), "*.tfstate*\n");
-          git("add", "-A"); git("commit", "-m", "fix");
+          publish("fix");
           const good = await scan(), fixed = (good.fixed_issues || []).map((i) => i.title).join("\n");
           console.log("access engine:", JSON.stringify(good.tools?.access));
           // A CI checkout normally has no developer .env files, so a CI scan must leave that one issue open.
